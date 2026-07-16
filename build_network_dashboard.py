@@ -8,6 +8,11 @@ Layers (edge weights from square matrices):
     are otherwise a near-complete graph where the shortest path is trivial)
 
 Shortest-path methods exposed in the UI: Dijkstra and A* (haversine heuristic).
+
+Effective distance (D_eff) mode follows Brockmann & Helbing (Science 2013):
+  edge d_eff(n→m) = 1 − ln(P_mn), where P_mn is the fraction of travellers
+  leaving origin n that go to destination m. Path D_eff is the sum of edge
+  d_eff along the Dijkstra shortest path on that metric.
 """
 
 from __future__ import annotations
@@ -97,6 +102,7 @@ MATRIX_SPECS = [
 
 SIMPLIFY_TOL = 0.01  # degrees ≈ 1 km; keeps HTML manageable
 MAX_EDGES_DRAW = 8000
+DEFF_P_FLOOR = 1e-15  # avoid ln(0) when a positive flow is tiny relative to outflow
 
 
 def _load_matrix(path: Path) -> pd.DataFrame:
@@ -188,6 +194,39 @@ def _edge_list_knn(mat: np.ndarray, k: int) -> list[list[float]]:
     return edges
 
 
+def _effective_distance_edges(
+    edges: list[list[float]],
+    friction: str,
+) -> list[list[float]]:
+    """Brockmann–Helbing edge effective distances.
+
+    For each origin n, P_mn is the share of outflow from n that goes to m.
+    Flow layers use the matrix weight as the flux; distance/time layers use
+    1/weight as a pseudo-flux so nearer links get higher probability.
+    d_eff(n→m) = 1 − ln(P_mn).
+    """
+    outgoing: dict[int, list[tuple[int, float]]] = {}
+    for i, j, w in edges:
+        ii, jj = int(i), int(j)
+        ww = float(w)
+        if ii == jj or not (ww > 0) or not math.isfinite(ww):
+            continue
+        flux = ww if friction == "inverse" else (1.0 / ww)
+        if not (flux > 0) or not math.isfinite(flux):
+            continue
+        outgoing.setdefault(ii, []).append((jj, flux))
+
+    deff: list[list[float]] = []
+    for n, nbrs in outgoing.items():
+        total = sum(f for _, f in nbrs)
+        if not (total > 0):
+            continue
+        for m, flux in nbrs:
+            p = max(flux / total, DEFF_P_FLOOR)
+            deff.append([n, m, 1.0 - math.log(p)])
+    return deff
+
+
 def build_layer(spec: dict, centroids: dict[str, tuple[float, float]]) -> dict | None:
     path: Path = spec["path"]
     if not path.exists():
@@ -205,6 +244,7 @@ def build_layer(spec: dict, centroids: dict[str, tuple[float, float]]) -> dict |
     else:
         edges = _edge_list_sparse(mat)
         graph_note = "observed non-zero flows"
+    deff_edges = _effective_distance_edges(edges, spec["friction"])
     # Cap drawing density if needed (keep all for pathfinding via same list)
     draw_edges = edges
     if len(draw_edges) > MAX_EDGES_DRAW:
@@ -227,7 +267,8 @@ def build_layer(spec: dict, centroids: dict[str, tuple[float, float]]) -> dict |
         for z in zones
     ]
     print(
-        f"  {spec['id']}: {len(zones)} nodes, {len(edges)} edges "
+        f"  {spec['id']}: {len(zones)} nodes, {len(edges)} edges, "
+        f"{len(deff_edges)} D_eff edges "
         f"({spec['friction']} friction, {graph_note})"
     )
     return {
@@ -241,6 +282,7 @@ def build_layer(spec: dict, centroids: dict[str, tuple[float, float]]) -> dict |
         "nodes": nodes,
         "edges": edges,
         "draw_edges": draw_edges,
+        "deff_edges": deff_edges,
     }
 
 
@@ -261,6 +303,11 @@ def build_payload() -> dict:
             {"id": "astar", "label": "A* (haversine heuristic)"},
         ],
         "initial_view": {"lat": 1.6, "lon": 29.8, "zoom": 7},
+        "deff_default_top_n": 10,
+        "deff_citation": (
+            "Brockmann & Helbing, Science 2013 "
+            "(10.1126/science.1245200): D_eff = 1 − ln(P)"
+        ),
     }
 
 
@@ -275,7 +322,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   :root {
     --bg: #141414; --panel: rgba(20,20,20,0.94); --text: #f0ebe3;
     --muted: #aaa; --accent: #9b7d4e; --accent2: #ffd28a; --line: #444;
-    --path: #ffae42; --ok: #7cb87c;
+    --path: #ffae42; --ok: #7cb87c; --deff: #5ec8e8;
   }
   html, body { margin:0; padding:0; height:100%; background:var(--bg); color:var(--text);
     font-family:-apple-system, system-ui, "Segoe UI", Helvetica, Arial, sans-serif; }
@@ -285,8 +332,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding:12px 14px; border-radius:8px; box-shadow:0 2px 12px rgba(0,0,0,0.45);
     font-size:13px; line-height:1.4; box-sizing:border-box;
   }
-  #controls { top:12px; left:12px; width:min(360px, calc(100vw - 24px)); max-height:calc(100vh - 24px); overflow:auto; }
-  #legend { bottom:24px; left:12px; max-width:300px; }
+  #controls { top:12px; left:12px; width:min(380px, calc(100vw - 24px)); max-height:calc(100vh - 24px); overflow:auto; }
+  #legend { bottom:24px; left:12px; max-width:320px; }
   #status { bottom:24px; right:12px; max-width:min(360px, 46vw); font-size:12px; color:var(--muted); }
   h1 { margin:0 0 8px; font-size:16px; font-weight:700; color:var(--accent2); }
   label { display:block; margin-top:8px; font-size:11px; color:var(--muted); }
@@ -301,6 +348,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   button:hover { filter:brightness(1.08); }
   button:disabled { opacity:0.5; cursor:not-allowed; }
+  button.secondary { background:#333; color:var(--text); border:1px solid var(--line); }
   .hint { margin-top:8px; font-size:11px; color:var(--muted); }
   .search-wrap { position:relative; }
   .search-results {
@@ -316,45 +364,93 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .search-option:hover, .search-option.active { background:#2a2a2a; color:var(--accent2); }
   .search-empty { padding:8px; font-size:12px; color:var(--muted); font-style:italic; }
-  .methods { display:flex; gap:6px; margin-top:4px; }
-  .methods label.method {
+  .methods, .modes { display:flex; gap:6px; margin-top:4px; }
+  .methods label.method, .modes label.mode {
     flex:1; margin:0; display:flex; align-items:center; gap:6px; padding:6px 8px;
     border:1px solid var(--line); border-radius:4px; cursor:pointer; color:var(--text); font-size:12px;
   }
-  .methods input { width:auto; margin:0; }
+  .methods input, .modes input { width:auto; margin:0; }
   .swatch { display:inline-block; width:18px; height:3px; vertical-align:middle; margin-right:6px; background:var(--path); }
-  .zone-fill { fill:#2a2a2a; fill-opacity:0.35; stroke:#666; stroke-width:0.6; }
+  .mode-block[hidden] { display:none !important; }
+  #deff-rank-list {
+    margin-top:8px; max-height:280px; overflow-y:auto; border:1px solid var(--line);
+    border-radius:4px; background:#1a1a1a;
+  }
+  .deff-rank-item {
+    display:flex; justify-content:space-between; gap:8px; width:100%;
+    text-align:left; background:transparent; color:var(--text); border:none;
+    border-bottom:1px solid #2a2a2a; border-radius:0; margin:0; padding:7px 8px;
+    font-size:12px; cursor:pointer; font-weight:400;
+  }
+  .deff-rank-item:hover { background:#242424; }
+  .deff-rank-item.selected { background:#243640; color:var(--deff); }
+  .deff-rank-item .rank { color:var(--muted); min-width:1.6em; }
+  .deff-rank-item .deff-val { font-variant-numeric:tabular-nums; color:var(--deff); white-space:nowrap; }
+  .deff-rank-empty { padding:10px 8px; color:var(--muted); font-size:12px; font-style:italic; }
 </style>
 </head>
 <body>
 <div id="map"></div>
 <div id="controls" class="panel">
   <h1>Health-zone network paths</h1>
+
+  <label>View mode</label>
+  <div class="modes" id="mode-group">
+    <label class="mode"><input type="radio" name="view-mode" value="path" checked> Shortest path</label>
+    <label class="mode"><input type="radio" name="view-mode" value="deff"> Effective distance</label>
+  </div>
+
   <label for="layer-select">Network layer</label>
   <select id="layer-select"></select>
   <p class="hint" id="layer-note"></p>
 
-  <label>Shortest-path method</label>
-  <div class="methods" id="method-group"></div>
+  <div id="path-mode-block" class="mode-block">
+    <label>Shortest-path method</label>
+    <div class="methods" id="method-group"></div>
 
-  <label for="origin-input">Origin health zone</label>
-  <div class="search-wrap" id="origin-wrap">
-    <input type="search" id="origin-input" autocomplete="off" spellcheck="false" placeholder="Type a health zone name…"/>
-    <div id="origin-results" class="search-results" hidden></div>
+    <label for="origin-input">Origin health zone</label>
+    <div class="search-wrap" id="origin-wrap">
+      <input type="search" id="origin-input" autocomplete="off" spellcheck="false" placeholder="Type a health zone name…"/>
+      <div id="origin-results" class="search-results" hidden></div>
+    </div>
+
+    <label for="dest-input">Destination health zone</label>
+    <div class="search-wrap" id="dest-wrap">
+      <input type="search" id="dest-input" autocomplete="off" spellcheck="false" placeholder="Type a health zone name…"/>
+      <div id="dest-results" class="search-results" hidden></div>
+    </div>
+
+    <button type="button" id="compute-btn">Compute shortest distance</button>
+    <p class="hint">Flowminder: larger flows lower friction (cost ∝ 1/flow). OSRM: larger distance/time raise friction (cost = weight). OSRM layers use a k-NN network so multi-hop paths are meaningful.</p>
   </div>
 
-  <label for="dest-input">Destination health zone</label>
-  <div class="search-wrap" id="dest-wrap">
-    <input type="search" id="dest-input" autocomplete="off" spellcheck="false" placeholder="Type a health zone name…"/>
-    <div id="dest-results" class="search-results" hidden></div>
-  </div>
+  <div id="deff-mode-block" class="mode-block" hidden>
+    <label for="deff-origin-input">Origin health zone</label>
+    <div class="search-wrap" id="deff-origin-wrap">
+      <input type="search" id="deff-origin-input" autocomplete="off" spellcheck="false" placeholder="Type a health zone name…"/>
+      <div id="deff-origin-results" class="search-results" hidden></div>
+    </div>
 
-  <button type="button" id="compute-btn">Compute shortest distance</button>
-  <p class="hint">Flowminder: larger flows lower friction (cost ∝ 1/flow). OSRM: larger distance/time raise friction (cost = weight). OSRM layers use a k-NN network so multi-hop paths are meaningful.</p>
+    <label for="deff-topn">Highlight top N by D<sub>eff</sub></label>
+    <input type="number" id="deff-topn" min="1" max="100" step="1" value="10"/>
+
+    <button type="button" id="deff-compute-btn">Rank closest zones</button>
+    <button type="button" id="deff-reset-topn" class="secondary">Reset highlight to top N</button>
+
+    <label>Closest zones (click to toggle highlight)</label>
+    <div id="deff-rank-list"><div class="deff-rank-empty">Choose an origin and rank.</div></div>
+    <p class="hint" id="deff-cite"></p>
+  </div>
 </div>
 <div id="legend" class="panel">
-  <div><span class="swatch" style="background:#888;opacity:0.55"></span> Network edges (width ∝ weight)</div>
-  <div style="margin-top:4px"><span class="swatch"></span> Shortest-path edges</div>
+  <div id="legend-path">
+    <div><span class="swatch" style="background:#888;opacity:0.55"></span> Network edges (width ∝ weight)</div>
+    <div style="margin-top:4px"><span class="swatch"></span> Shortest-path edges</div>
+  </div>
+  <div id="legend-deff" hidden>
+    <div><span class="swatch" style="background:#888;opacity:0.25"></span> Raw mobility / road edges (subdued)</div>
+    <div style="margin-top:4px"><span class="swatch" style="background:#5ec8e8"></span> Highlighted D<sub>eff</sub> paths</div>
+  </div>
 </div>
 <div id="status" class="panel">Select a layer, choose origin &amp; destination, then compute.</div>
 
@@ -365,6 +461,7 @@ const PAYLOAD = JSON.parse(document.getElementById("payload").textContent);
 const LAYERS = PAYLOAD.layers || [];
 const METHODS = PAYLOAD.methods || [];
 const view = PAYLOAD.initial_view || {lat:0, lon:25, zoom:5};
+const DEFF_DEFAULT_TOP_N = PAYLOAD.deff_default_top_n || 10;
 
 const map = L.map("map").setView([view.lat, view.lon], view.zoom);
 L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
@@ -380,6 +477,10 @@ const geoLayer = L.geoJSON(PAYLOAD.geometry, {
     const nom = feature.properties.nom;
     layer.bindTooltip(nom, {sticky:true, direction:"top", opacity:0.9});
     layer.on("click", function() {
+      if (viewMode === "deff") {
+        setDeffOrigin(nom);
+        return;
+      }
       if (!originNom) setOrigin(nom);
       else if (!destNom) setDest(nom);
       else setOrigin(nom);
@@ -395,13 +496,29 @@ const layerNote = document.getElementById("layer-note");
 const statusEl = document.getElementById("status");
 const computeBtn = document.getElementById("compute-btn");
 const methodGroup = document.getElementById("method-group");
+const pathModeBlock = document.getElementById("path-mode-block");
+const deffModeBlock = document.getElementById("deff-mode-block");
+const legendPath = document.getElementById("legend-path");
+const legendDeff = document.getElementById("legend-deff");
+const deffTopNInput = document.getElementById("deff-topn");
+const deffComputeBtn = document.getElementById("deff-compute-btn");
+const deffResetBtn = document.getElementById("deff-reset-topn");
+const deffRankList = document.getElementById("deff-rank-list");
+const deffCite = document.getElementById("deff-cite");
+
+deffTopNInput.value = String(DEFF_DEFAULT_TOP_N);
+deffCite.textContent = PAYLOAD.deff_citation ||
+  "D_eff = 1 − ln(P); path D_eff sums edge distances along the Dijkstra path (Brockmann & Helbing 2013).";
 
 let currentLayer = null;
 let originNom = null;
 let destNom = null;
+let deffOriginNom = null;
 let selectedMethod = (METHODS[0] && METHODS[0].id) || "dijkstra";
+let viewMode = "path";
+let deffRanking = []; // [{nom, deff, hops, path}]
+let highlightedDests = new Set();
 
-// --- UI setup ---
 LAYERS.forEach(function(Lyr, i) {
   const opt = document.createElement("option");
   opt.value = Lyr.id;
@@ -418,6 +535,9 @@ METHODS.forEach(function(m, i) {
 });
 methodGroup.addEventListener("change", function(e) {
   if (e.target && e.target.name === "sp-method") selectedMethod = e.target.value;
+});
+document.getElementById("mode-group").addEventListener("change", function(e) {
+  if (e.target && e.target.name === "view-mode") setViewMode(e.target.value);
 });
 
 function getLayer(id) {
@@ -453,13 +573,13 @@ function edgeCost(layer, weight) {
   return w;
 }
 
-function buildAdjacency(layer) {
+function buildAdjacency(layer, edgeList, costFn) {
   const n = layer.zones.length;
   const adj = Array.from({length: n}, function() { return []; });
   const costs = new Map();
-  (layer.edges || []).forEach(function(e) {
+  (edgeList || []).forEach(function(e) {
     const i = e[0], j = e[1], w = e[2];
-    const c = edgeCost(layer, w);
+    const c = costFn(w);
     if (!isFinite(c)) return;
     adj[i].push(j);
     costs.set(i + ">" + j, {cost: c, weight: w});
@@ -467,37 +587,27 @@ function buildAdjacency(layer) {
   return {adj: adj, costs: costs};
 }
 
-// Binary-heap Dijkstra / A*
-function shortestPath(layer, origin, dest, method) {
-  const idx = zoneIndex(layer);
-  const si = idx[origin], ti = idx[dest];
-  if (si == null || ti == null) return null;
-  if (si === ti) return {nodes: [si], edges: [], cost: 0, weightSum: 0};
-
-  const {adj, costs} = buildAdjacency(layer);
+function runDijkstra(layer, edgeList, costFn, originIdx, destIdx, method) {
+  const n = layer.zones.length;
+  if (originIdx == null || originIdx < 0 || originIdx >= n) return null;
+  const {adj, costs} = buildAdjacency(layer, edgeList, costFn);
   const nodes = layer.nodes;
-  const n = nodes.length;
   const dist = new Float64Array(n);
   const prev = new Int32Array(n);
   const prevEdgeW = new Float64Array(n);
   dist.fill(Infinity);
   prev.fill(-1);
-  dist[si] = 0;
+  dist[originIdx] = 0;
 
   function heuristic(i) {
-    if (method !== "astar") return 0;
-    // Admissible-ish geographic lower bound; scaled lightly so it guides without dominating.
-    const km = haversineKm(nodes[i], nodes[ti]);
+    if (method !== "astar" || destIdx == null || destIdx < 0) return 0;
+    const km = haversineKm(nodes[i], nodes[destIdx]);
     if (layer.friction === "direct") {
-      // OSRM units: km or minutes — use km as optimistic lower bound for distance;
-      // for time, ~0.8 min/km as a soft lower bound (fast road).
       return layer.unit === "min" ? km * 0.5 : km;
     }
-    // Inverse-friction networks: heuristic = 0 (no safe geographic lower bound on 1/flow).
     return 0;
   }
 
-  // min-heap of [fScore, node]
   const heap = [];
   function push(f, i) {
     heap.push([f, i]);
@@ -524,7 +634,7 @@ function shortestPath(layer, origin, dest, method) {
     return out;
   }
 
-  push(heuristic(si), si);
+  push(heuristic(originIdx), originIdx);
   const seen = new Uint8Array(n);
 
   while (heap.length) {
@@ -532,7 +642,7 @@ function shortestPath(layer, origin, dest, method) {
     const u = item[1];
     if (seen[u]) continue;
     seen[u] = 1;
-    if (u === ti) break;
+    if (destIdx != null && destIdx >= 0 && u === destIdx) break;
     const nbrs = adj[u];
     for (let nbi = 0; nbi < nbrs.length; nbi++) {
       const v = nbrs[nbi];
@@ -549,30 +659,77 @@ function shortestPath(layer, origin, dest, method) {
     }
   }
 
-  if (!isFinite(dist[ti])) return null;
-
-  const pathNodes = [];
-  const pathEdges = [];
-  let cur = ti;
-  while (cur !== -1) {
-    pathNodes.push(cur);
-    const p = prev[cur];
-    if (p !== -1) {
-      pathEdges.push({from: p, to: cur, weight: prevEdgeW[cur]});
+  function reconstruct(ti) {
+    if (!isFinite(dist[ti])) return null;
+    const pathNodes = [];
+    const pathEdges = [];
+    let cur = ti;
+    while (cur !== -1) {
+      pathNodes.push(cur);
+      const p = prev[cur];
+      if (p !== -1) pathEdges.push({from: p, to: cur, weight: prevEdgeW[cur]});
+      cur = p;
     }
-    cur = p;
+    pathNodes.reverse();
+    pathEdges.reverse();
+    let weightSum = 0;
+    pathEdges.forEach(function(e) { weightSum += e.weight; });
+    return {
+      nodes: pathNodes,
+      edges: pathEdges,
+      cost: dist[ti],
+      weightSum: weightSum,
+    };
   }
-  pathNodes.reverse();
-  pathEdges.reverse();
 
-  let weightSum = 0;
-  pathEdges.forEach(function(e) { weightSum += e.weight; });
-  return {
-    nodes: pathNodes,
-    edges: pathEdges,
-    cost: dist[ti],
-    weightSum: weightSum,
-  };
+  return {dist: dist, prev: prev, reconstruct: reconstruct};
+}
+
+function shortestPath(layer, origin, dest, method) {
+  const idx = zoneIndex(layer);
+  const si = idx[origin], ti = idx[dest];
+  if (si == null || ti == null) return null;
+  if (si === ti) return {nodes: [si], edges: [], cost: 0, weightSum: 0};
+  const run = runDijkstra(
+    layer,
+    layer.edges || [],
+    function(w) { return edgeCost(layer, w); },
+    si,
+    ti,
+    method
+  );
+  return run ? run.reconstruct(ti) : null;
+}
+
+function singleSourceDeff(layer, origin) {
+  const idx = zoneIndex(layer);
+  const si = idx[origin];
+  if (si == null) return null;
+  const deffEdges = layer.deff_edges || [];
+  if (!deffEdges.length) return null;
+  const run = runDijkstra(
+    layer,
+    deffEdges,
+    function(w) { return Number(w); },
+    si,
+    null,
+    "dijkstra"
+  );
+  if (!run) return null;
+  const ranking = [];
+  for (let i = 0; i < layer.zones.length; i++) {
+    if (i === si || !isFinite(run.dist[i])) continue;
+    const path = run.reconstruct(i);
+    if (!path) continue;
+    ranking.push({
+      nom: layer.zones[i],
+      deff: run.dist[i],
+      hops: path.edges.length,
+      path: path,
+    });
+  }
+  ranking.sort(function(a, b) { return a.deff - b.deff; });
+  return {originIdx: si, ranking: ranking};
 }
 
 function weightToWidth(w, wMin, wMax) {
@@ -583,7 +740,6 @@ function weightToWidth(w, wMin, wMax) {
 
 function drawNetwork(layer) {
   edgeLayer.clearLayers();
-  pathLayer.clearLayers();
   if (!layer) return;
   const edges = layer.draw_edges || layer.edges || [];
   let wMin = Infinity, wMax = -Infinity;
@@ -593,6 +749,7 @@ function drawNetwork(layer) {
     if (w > wMax) wMax = w;
   });
   const nodes = layer.nodes;
+  const opacity = viewMode === "deff" ? 0.08 : 0.28;
   edges.forEach(function(e) {
     const a = nodes[e[0]], b = nodes[e[1]];
     if (!a || !b) return;
@@ -600,7 +757,7 @@ function drawNetwork(layer) {
     L.polyline([[a.lat, a.lon], [b.lat, b.lon]], {
       color: layer.color || "#888",
       weight: weightToWidth(w, wMin, wMax),
-      opacity: 0.28,
+      opacity: opacity,
       interactive: false,
     }).addTo(edgeLayer);
   });
@@ -633,8 +790,100 @@ function drawPath(layer, result) {
   });
 }
 
+function drawDeffHighlights(layer) {
+  pathLayer.clearLayers();
+  if (!layer || !deffRanking.length) return;
+  const nodes = layer.nodes;
+  const selected = deffRanking.filter(function(r) {
+    return highlightedDests.has(r.nom);
+  });
+  if (!selected.length) return;
+
+  const edgeKey = {};
+  selected.forEach(function(r) {
+    (r.path.edges || []).forEach(function(e) {
+      const key = e.from + ">" + e.to;
+      if (!edgeKey[key]) edgeKey[key] = e;
+    });
+  });
+  Object.keys(edgeKey).forEach(function(key) {
+    const e = edgeKey[key];
+    const a = nodes[e.from], b = nodes[e.to];
+    if (!a || !b) return;
+    L.polyline([[a.lat, a.lon], [b.lat, b.lon]], {
+      color: "#5ec8e8",
+      weight: 4.5,
+      opacity: 0.9,
+      interactive: false,
+    }).addTo(pathLayer);
+  });
+
+  if (deffOriginNom) {
+    const oi = zoneIndex(layer)[deffOriginNom];
+    if (oi != null && nodes[oi]) {
+      L.circleMarker([nodes[oi].lat, nodes[oi].lon], {
+        radius: 8,
+        color: "#fff",
+        weight: 1.5,
+        fillColor: "#7cb87c",
+        fillOpacity: 1,
+      }).bindTooltip(deffOriginNom, {direction:"top"}).addTo(pathLayer);
+    }
+  }
+  selected.forEach(function(r) {
+    const ti = zoneIndex(layer)[r.nom];
+    if (ti == null || !nodes[ti]) return;
+    L.circleMarker([nodes[ti].lat, nodes[ti].lon], {
+      radius: 6,
+      color: "#fff",
+      weight: 1.2,
+      fillColor: "#5ec8e8",
+      fillOpacity: 1,
+    }).bindTooltip(r.nom + " · D_eff=" + r.deff.toFixed(3), {direction:"top"}).addTo(pathLayer);
+  });
+}
+
+function renderDeffRankList() {
+  if (!deffRanking.length) {
+    deffRankList.innerHTML = "<div class='deff-rank-empty'>No reachable zones from this origin on the D_eff network.</div>";
+    return;
+  }
+  deffRankList.innerHTML = deffRanking.map(function(r, i) {
+    const sel = highlightedDests.has(r.nom) ? " selected" : "";
+    return "<button type='button' class='deff-rank-item" + sel + "' data-nom='" + esc(r.nom) + "'>" +
+      "<span><span class='rank'>" + (i + 1) + ".</span> " + esc(r.nom) +
+      " <span style='color:#777'>(" + r.hops + " hop" + (r.hops === 1 ? "" : "s") + ")</span></span>" +
+      "<span class='deff-val'>" + r.deff.toFixed(3) + "</span></button>";
+  }).join("");
+}
+
+function applyDefaultDeffHighlights() {
+  highlightedDests = new Set();
+  const n = Math.max(1, parseInt(deffTopNInput.value, 10) || DEFF_DEFAULT_TOP_N);
+  deffRanking.slice(0, n).forEach(function(r) { highlightedDests.add(r.nom); });
+}
+
+function setViewMode(mode) {
+  viewMode = mode === "deff" ? "deff" : "path";
+  pathModeBlock.hidden = viewMode !== "path";
+  deffModeBlock.hidden = viewMode !== "deff";
+  legendPath.hidden = viewMode !== "path";
+  legendDeff.hidden = viewMode !== "deff";
+  pathLayer.clearLayers();
+  drawNetwork(currentLayer);
+  if (viewMode === "deff") {
+    statusEl.textContent = "D_eff mode: pick an origin to rank zones by effective distance.";
+    if (deffRanking.length) drawDeffHighlights(currentLayer);
+  } else {
+    statusEl.textContent = "Shortest-path mode: choose origin & destination, then compute.";
+  }
+}
+
 function setLayer(id) {
   currentLayer = getLayer(id);
+  deffRanking = [];
+  highlightedDests = new Set();
+  deffRankList.innerHTML = "<div class='deff-rank-empty'>Choose an origin and rank.</div>";
   drawNetwork(currentLayer);
   pathLayer.clearLayers();
   if (currentLayer) {
@@ -642,7 +891,8 @@ function setLayer(id) {
       " · friction: " + (currentLayer.friction === "inverse" ? "1 / weight" : "weight") +
       " · unit: " + currentLayer.unit;
     statusEl.textContent = currentLayer.label + ": " +
-      currentLayer.zones.length + " nodes, " + currentLayer.edges.length + " edges.";
+      currentLayer.zones.length + " nodes, " + currentLayer.edges.length + " edges" +
+      (currentLayer.deff_edges ? (", " + currentLayer.deff_edges.length + " D_eff edges") : "") + ".";
   }
 }
 
@@ -650,7 +900,6 @@ layerSelect.addEventListener("change", function() {
   setLayer(layerSelect.value);
 });
 
-// --- autocomplete ---
 function bindSearch(inputId, resultsId, wrapId, onPick) {
   const input = document.getElementById(inputId);
   const results = document.getElementById(resultsId);
@@ -721,15 +970,23 @@ function setDest(nom) {
   destNom = nom;
   destSearch.setValue(nom);
 }
+function setDeffOrigin(nom) {
+  deffOriginNom = nom;
+  deffOriginSearch.setValue(nom);
+}
 
 const originSearch = bindSearch("origin-input", "origin-results", "origin-wrap", setOrigin);
 const destSearch = bindSearch("dest-input", "dest-results", "dest-wrap", setDest);
+const deffOriginSearch = bindSearch("deff-origin-input", "deff-origin-results", "deff-origin-wrap", setDeffOrigin);
 
 originSearch.input.addEventListener("input", function() {
   if (!originSearch.input.value.trim()) originNom = null;
 });
 destSearch.input.addEventListener("input", function() {
   if (!destSearch.input.value.trim()) destNom = null;
+});
+deffOriginSearch.input.addEventListener("input", function() {
+  if (!deffOriginSearch.input.value.trim()) deffOriginNom = null;
 });
 
 computeBtn.addEventListener("click", function() {
@@ -773,7 +1030,66 @@ computeBtn.addEventListener("click", function() {
   }
 });
 
+function runDeffRanking() {
+  if (!currentLayer) return;
+  const o = deffOriginNom || deffOriginSearch.input.value.trim();
+  if (!o) {
+    statusEl.textContent = "Enter an origin health zone for D_eff ranking.";
+    return;
+  }
+  if (currentLayer.zones.indexOf(o) < 0) {
+    statusEl.textContent = "Origin must exist in the selected layer.";
+    return;
+  }
+  deffOriginNom = o;
+  const result = singleSourceDeff(currentLayer, o);
+  if (!result || !result.ranking.length) {
+    deffRanking = [];
+    highlightedDests = new Set();
+    renderDeffRankList();
+    pathLayer.clearLayers();
+    statusEl.textContent = "No D_eff paths from " + o + " on this layer.";
+    return;
+  }
+  deffRanking = result.ranking;
+  applyDefaultDeffHighlights();
+  renderDeffRankList();
+  drawNetwork(currentLayer);
+  drawDeffHighlights(currentLayer);
+  const n = highlightedDests.size;
+  statusEl.innerHTML =
+    "<strong>D<sub>eff</sub> from " + esc(o) + "</strong><br/>" +
+    deffRanking.length + " reachable zones · highlighting " + n + " path(s).<br/>" +
+    "Closest: " + esc(deffRanking[0].nom) + " (D<sub>eff</sub>=" +
+    deffRanking[0].deff.toFixed(3) + ").";
+  const latlngs = [[currentLayer.nodes[result.originIdx].lat, currentLayer.nodes[result.originIdx].lon]];
+  deffRanking.slice(0, n).forEach(function(r) {
+    const ti = zoneIndex(currentLayer)[r.nom];
+    if (ti != null) latlngs.push([currentLayer.nodes[ti].lat, currentLayer.nodes[ti].lon]);
+  });
+  if (latlngs.length > 1) map.fitBounds(L.latLngBounds(latlngs), {padding:[40,40], maxZoom:9});
+}
+
+deffComputeBtn.addEventListener("click", runDeffRanking);
+deffResetBtn.addEventListener("click", function() {
+  if (!deffRanking.length) return;
+  applyDefaultDeffHighlights();
+  renderDeffRankList();
+  drawDeffHighlights(currentLayer);
+});
+deffRankList.addEventListener("click", function(e) {
+  const btn = e.target.closest(".deff-rank-item");
+  if (!btn) return;
+  const nom = btn.getAttribute("data-nom");
+  if (!nom) return;
+  if (highlightedDests.has(nom)) highlightedDests.delete(nom);
+  else highlightedDests.add(nom);
+  renderDeffRankList();
+  drawDeffHighlights(currentLayer);
+});
+
 setLayer(layerSelect.value);
+setViewMode("path");
 </script>
 </body>
 </html>
