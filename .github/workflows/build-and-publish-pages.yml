@@ -1,0 +1,135 @@
+# Build standalone HTML and publish to GitHub Pages (via committed index.html).
+# Triggered on pushes to main, via repository_dispatch from BDBV2026-Data, or manually.
+
+name: Build and publish pages
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "index.html"
+      - "network_healthzone_shortest_path_dashboard.html"
+      - "README.md"
+  workflow_dispatch:
+    inputs:
+      data_repo_ref:
+        description: "BDBV2026-Data git ref (branch, tag, or SHA). Leave empty for latest GitHub release."
+        required: false
+        default: ""
+  repository_dispatch:
+    types: [data-updated]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-pages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DATA_REPO: INRB-UMIE/BDBV2026-Data
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve data ref
+        id: refs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          resolve_latest_data_ref() {
+            if release_json="$(gh release view --repo "${DATA_REPO}" --json targetCommitish,tagName 2>/dev/null)"; then
+              ref="$(jq -r '.targetCommitish' <<< "${release_json}")"
+              tag="$(jq -r '.tagName' <<< "${release_json}")"
+              echo "Using latest ${DATA_REPO} release ${tag} @ ${ref}" >&2
+              echo "${ref}"
+              return
+            fi
+            echo "::warning::No GitHub release found on ${DATA_REPO}; falling back to main." >&2
+            echo "main"
+          }
+
+          DASH_REF="${{ github.ref_name }}"
+          DATA_REF=""
+
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            if [ -n "${{ github.event.client_payload.dashboard_branch }}" ]; then
+              DASH_REF="${{ github.event.client_payload.dashboard_branch }}"
+            fi
+            if [ -n "${{ github.event.client_payload.data_ref }}" ]; then
+              DATA_REF="${{ github.event.client_payload.data_ref }}"
+            elif [ -n "${{ github.event.client_payload.sha }}" ]; then
+              DATA_REF="${{ github.event.client_payload.sha }}"
+            fi
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -n "${{ inputs.data_repo_ref }}" ]; then
+              DATA_REF="${{ inputs.data_repo_ref }}"
+            fi
+          fi
+
+          if [ -z "${DATA_REF}" ]; then
+            DATA_REF="$(resolve_latest_data_ref)"
+          fi
+
+          echo "dashboard_ref=${DASH_REF}" >> "$GITHUB_OUTPUT"
+          echo "data_ref=${DATA_REF}" >> "$GITHUB_OUTPUT"
+          echo "Dashboard branch: ${DASH_REF}"
+          echo "Data ref: ${DATA_REF}"
+
+      - name: Checkout mobility dashboard
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.refs.outputs.dashboard_ref }}
+          path: dashboard
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout BDBV2026-Data
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DATA_REPO }}
+          ref: ${{ steps.refs.outputs.data_ref }}
+          lfs: true
+          path: dashboard/BDBV2026-Data
+          # Omit token when BDBV2026-Data is public. If private, set repo secret
+          # DATA_REPO_TOKEN (Contents: Read) and uncomment:
+          # token: ${{ secrets.DATA_REPO_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: dashboard/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r dashboard/requirements.txt
+
+      - name: Build dashboard HTML
+        working-directory: dashboard
+        env:
+          BDBV_DATA_ROOT: ${{ github.workspace }}/dashboard/BDBV2026-Data
+        run: |
+          set -euo pipefail
+          test -f "${BDBV_DATA_ROOT}/build/drc_health_zones.geojson"
+          python build_network_dashboard.py
+
+      - name: Commit and push Pages artefacts
+        working-directory: dashboard
+        env:
+          DATA_REF: ${{ steps.refs.outputs.data_ref }}
+          DATA_REPO: ${{ env.DATA_REPO }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html network_healthzone_shortest_path_dashboard.html
+          if git diff --cached --quiet; then
+            echo "No HTML changes to commit."
+            exit 0
+          fi
+          git commit -m "CI: rebuild mobility dashboard from ${DATA_REPO}@${DATA_REF}"
+          git push origin "HEAD:${{ steps.refs.outputs.dashboard_ref }}"

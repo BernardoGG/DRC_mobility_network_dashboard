@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+# Nested data checkout used by CI / local convenience clones
+BDBV2026-Data/
